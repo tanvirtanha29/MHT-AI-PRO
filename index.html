@@ -2198,7 +2198,7 @@ CRITICAL IDENTITY, FAMILY & WRITING RULES:
 
       async function generateAiImageForPrompt(userPrompt) {
         const cleanKey = (GEMINI_API_KEY || '').trim();
-        const hasRealKey = cleanKey && cleanKey !== 'YOUR_GEMINI_API_KEY_HERE';
+        const hasRealKey = cleanKey && cleanKey !== 'YOUR_GEMINI_API_KEY_HERE' && cleanKey !== 'PASTE_YOUR_NEW_GEMINI_API_KEY_HERE';
 
         // 1. Try Gemini Imagen 3 API if API Key is configured
         if (hasRealKey) {
@@ -2938,6 +2938,11 @@ CRITICAL IDENTITY, FAMILY & WRITING RULES:
         loadVoices() {
           if (!this.synth) return;
           try { this.voices = this.synth.getVoices() || []; } catch (e) { this.voices = []; }
+          if (!this.voices.length && this.synth) {
+            setTimeout(() => {
+              try { this.voices = this.synth.getVoices() || []; } catch (e) {}
+            }, 500);
+          }
         }
 
         pickSweetFemaleVoice(isBangla) {
@@ -2978,53 +2983,90 @@ CRITICAL IDENTITY, FAMILY & WRITING RULES:
         }
 
         speak(text, onComplete) {
-          if (audio.muted || !this.synth) {
+          if (!this.synth) {
+            if (onComplete) onComplete(new Error('Speech synthesis is not supported in this browser.'));
+            return;
+          }
+
+          const clean = this.cleanTextForSpeech(text);
+          if (!clean) {
             if (onComplete) onComplete();
             return;
           }
 
           try {
             this.stopSpeaking();
-            const clean = this.cleanTextForSpeech(text);
-            if (!clean) {
-              if (onComplete) onComplete();
-              return;
+            this.loadVoices();
+
+            // Android/browser TTS engines can fail on very long utterances.
+            // Split the reply into short sentence-aware chunks and queue them.
+            const chunks = [];
+            let remaining = clean;
+            while (remaining.length > 220) {
+              let cut = remaining.lastIndexOf('।', 220);
+              if (cut < 100) cut = remaining.lastIndexOf('.', 220);
+              if (cut < 100) cut = remaining.lastIndexOf('?', 220);
+              if (cut < 100) cut = remaining.lastIndexOf(' ', 220);
+              if (cut < 1) cut = 220;
+              chunks.push(remaining.slice(0, cut + 1).trim());
+              remaining = remaining.slice(cut + 1).trim();
             }
+            if (remaining) chunks.push(remaining);
 
-            const isBangla = /[\u0980-\u09FF]/.test(clean);
-            const utterance = new SpeechSynthesisUtterance(clean);
-            const chosenVoice = this.pickSweetFemaleVoice(isBangla);
-
-            if (chosenVoice) utterance.voice = chosenVoice;
-            utterance.lang = isBangla ? 'bn-BD' : 'en-US';
-            utterance.pitch = 1.2;
-            utterance.rate = 0.96;
-            utterance.volume = 1.0;
-
-            utterance.onstart = () => {
-              state.isSpeaking = true;
-              this.updateVoiceUI('speaking');
-            };
-
-            const handleFinish = () => {
+            let index = 0;
+            let finished = false;
+            const finish = (error) => {
+              if (finished) return;
+              finished = true;
               state.isSpeaking = false;
               if (state.voiceOverlayOpen) {
-                this.updateVoiceUI('listening');
-                this.startListening();
+                this.updateVoiceUI('idle');
+                // Wait until submitMessage() has cleared its generating flag.
+                setTimeout(() => {
+                  if (state.voiceOverlayOpen && !state.isGenerating && !state.isListening) {
+                    this.startListening();
+                  }
+                }, 350);
               } else {
                 this.stopEqualizerAnimation();
               }
-              if (onComplete) onComplete();
+              if (onComplete) onComplete(error || null);
             };
 
-            utterance.onend = handleFinish;
-            utterance.onerror = handleFinish;
+            const speakNext = () => {
+              if (index >= chunks.length) {
+                finish();
+                return;
+              }
+              const part = chunks[index++];
+              const isBangla = /[\u0980-\u09FF]/.test(part);
+              const utterance = new SpeechSynthesisUtterance(part);
+              const chosenVoice = this.pickSweetFemaleVoice(isBangla);
+              if (chosenVoice) utterance.voice = chosenVoice;
+              utterance.lang = isBangla ? 'bn-BD' : 'en-US';
+              utterance.pitch = 1.08;
+              utterance.rate = 0.92;
+              utterance.volume = 1;
+              utterance.onstart = () => {
+                state.isSpeaking = true;
+                this.updateVoiceUI('speaking');
+              };
+              utterance.onend = speakNext;
+              utterance.onerror = (event) => {
+                // Continue remaining text if one chunk is rejected by the device TTS.
+                if (index < chunks.length) speakNext();
+                else finish(new Error(event && event.error ? event.error : 'TTS playback failed'));
+              };
+              this.synth.speak(utterance);
+            };
 
-            this.synth.speak(utterance);
+            // Some Android WebViews leave the engine paused after a previous cancel.
+            if (this.synth.paused) this.synth.resume();
+            speakNext();
           } catch (e) {
             state.isSpeaking = false;
             this.stopEqualizerAnimation();
-            if (onComplete) onComplete();
+            if (onComplete) onComplete(e);
           }
         }
 
@@ -4004,21 +4046,18 @@ CRITICAL IDENTITY, FAMILY & WRITING RULES:
 
       async function generateMhtAiResponse(userPrompt, photos = [], files = []) {
         const cleanKey = (GEMINI_API_KEY || '').trim();
-        const hasRealKey = cleanKey && cleanKey !== 'YOUR_GEMINI_API_KEY_HERE';
-
-        if (!hasRealKey) {
-          await new Promise((r) => setTimeout(r, 420));
-          return getBuiltInSweetResponse(userPrompt, photos, files);
+        if (!cleanKey || cleanKey === 'PASTE_YOUR_NEW_GEMINI_API_KEY_HERE') {
+          throw new Error('Gemini API key দেওয়া হয়নি। নতুন API key বসিয়ে আবার চেষ্টা করুন।');
         }
 
-        const userParts = [{ text: userPrompt }];
+        const userParts = [{ text: String(userPrompt || '') }];
         files.forEach((f) => {
-          userParts.push({
-            text: `\n\n--- Attached File: ${f.name} ---\n${f.textContent}`
-          });
+          if (f && f.textContent) {
+            userParts.push({ text: `\n\n--- Attached File: ${f.name || 'file'} ---\n${f.textContent}` });
+          }
         });
         photos.forEach((p) => {
-          const base64Data = p.dataUrl.split(',')[1];
+          const base64Data = p && p.dataUrl ? p.dataUrl.split(',')[1] : '';
           if (base64Data) {
             userParts.push({
               inlineData: {
@@ -4030,41 +4069,53 @@ CRITICAL IDENTITY, FAMILY & WRITING RULES:
         });
 
         const session = getActiveSession();
-        const historyContents = session.messages.slice(-10, -1).map((m) => ({
-          role: m.sender === 'user' ? 'user' : 'model',
-          parts: [{ text: m.text }]
-        }));
+        const historyContents = session.messages.slice(-11, -1)
+          .filter((m) => m && (m.sender === 'user' || m.sender === 'ai') && m.text)
+          .map((m) => ({
+            role: m.sender === 'user' ? 'user' : 'model',
+            parts: [{ text: String(m.text).slice(0, 12000) }]
+          }));
         historyContents.push({ role: 'user', parts: userParts });
 
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 45000);
         try {
-          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(cleanKey)}`;
           const response = await fetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
             body: JSON.stringify({
-              systemInstruction: {
-                parts: [{ text: MHT_SYSTEM_INSTRUCTION }]
-              },
+              systemInstruction: { parts: [{ text: MHT_SYSTEM_INSTRUCTION }] },
               contents: historyContents,
-              generationConfig: {
-                temperature: 0.72,
-                maxOutputTokens: 8192
-              }
+              generationConfig: { temperature: 0.72, maxOutputTokens: 8192 }
             })
           });
 
+          const data = await response.json().catch(() => ({}));
           if (!response.ok) {
-            return getBuiltInSweetResponse(userPrompt, photos, files);
+            const apiMessage = data && data.error && data.error.message
+              ? data.error.message
+              : `HTTP ${response.status}`;
+            throw new Error(`Gemini API error (${response.status}): ${apiMessage}`);
           }
-
-          const data = await response.json();
-          const aiText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          const aiText = (data?.candidates || [])
+            .flatMap((candidate) => candidate?.content?.parts || [])
+            .map((part) => part.text || '')
+            .join('\n')
+            .trim();
           if (!aiText) {
-            return getBuiltInSweetResponse(userPrompt, photos, files);
+            const reason = data?.promptFeedback?.blockReason || data?.candidates?.[0]?.finishReason || 'Empty response';
+            throw new Error(`AI কোনো উত্তর দেয়নি: ${reason}`);
           }
           return aiText;
         } catch (err) {
-          return getBuiltInSweetResponse(userPrompt, photos, files);
+          if (err && err.name === 'AbortError') {
+            throw new Error('AI উত্তর দিতে বেশি সময় নিচ্ছে। ইন্টারনেট পরীক্ষা করে আবার চেষ্টা করুন।');
+          }
+          throw err;
+        } finally {
+          clearTimeout(timeoutId);
         }
       }
 
@@ -4150,8 +4201,13 @@ CRITICAL IDENTITY, FAMILY & WRITING RULES:
           }
         } catch (err) {
           removeThinkingIndicator();
-          const safeReply = getBuiltInSweetResponse(effectivePrompt, attachedPhotosCopy, attachedFilesCopy);
+          const detail = err && err.message ? err.message : 'অজানা সমস্যা হয়েছে।';
+          const safeReply = `## MHT AI সংযোগ সমস্যা ⚠️\n\nদুঃখিত, এই মুহূর্তে AI উত্তর তৈরি করতে পারেনি।\n\n**সমস্যা:** ${detail}\n\nAPI key, ইন্টারনেট সংযোগ এবং Gemini API access পরীক্ষা করে আবার চেষ্টা করুন।`;
           appendChatMessage({ sender: 'ai', text: safeReply });
+          if (fromVoice && state.voiceOverlayOpen) {
+            voiceLiveTranscript.textContent = voiceEngine.cleanTextForSpeech(safeReply);
+            voiceEngine.speak(safeReply);
+          }
         } finally {
           state.isGenerating = false;
         }
@@ -4183,6 +4239,15 @@ CRITICAL IDENTITY, FAMILY & WRITING RULES:
 
       function openVoiceStudio() {
         audio.init();
+        // Prime the device speech engine during the direct user gesture.
+        try {
+          if (window.speechSynthesis && window.SpeechSynthesisUtterance) {
+            window.speechSynthesis.cancel();
+            const unlockUtterance = new SpeechSynthesisUtterance('');
+            unlockUtterance.volume = 0;
+            window.speechSynthesis.speak(unlockUtterance);
+          }
+        } catch (e) {}
         audio.playKeySound('enter');
         state.voiceOverlayOpen = true;
         micHelpBanner.classList.add('hidden');
